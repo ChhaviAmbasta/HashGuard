@@ -6,7 +6,7 @@ Enterprise Authentication Module - Flask Application
 import hashlib
 import os
 import random
-import sqlite3
+import turso_serverless
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -57,30 +57,20 @@ app.config["MAIL_DEFAULT_SENDER"] = os.environ.get("MAIL_DEFAULT_SENDER", os.env
 mail = Mail(app)
 
 
+def dict_row(cursor, row):
+    return {
+        column[0]: value
+        for column, value in zip(cursor.description, row)
+    }
+
+
 def get_db_connection():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
+    conn = turso_serverless.connect(
+        os.environ["TURSO_DATABASE_URL"],
+        auth_token=os.environ["TURSO_AUTH_TOKEN"]
+    )
+    conn.row_factory = dict_row
     return conn
-
-
-def _ensure_content_hash_column():
-    conn = get_db_connection()
-    try:
-        table_row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='files'"
-        ).fetchone()
-        if not table_row:
-            return
-        columns = conn.execute("PRAGMA table_info(files)").fetchall()
-        column_names = [col["name"] for col in columns]
-        if "content_hash" not in column_names:
-            conn.execute("ALTER TABLE files ADD COLUMN content_hash TEXT")
-            conn.commit()
-    finally:
-        conn.close()
-
-
-_ensure_content_hash_column()
 
 
 def hash_security_answer(answer):
@@ -1034,9 +1024,9 @@ def inject_notifications():
                 (session["user_id"],),
             ).fetchall()
             unread_count = conn.execute(
-                "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
+                "SELECT COUNT(*) AS unread_count FROM notifications WHERE user_id = ? AND is_read = 0",
                 (session["user_id"],),
-            ).fetchone()[0]
+            ).fetchone()["unread_count"]
         finally:
             conn.close()
         return {

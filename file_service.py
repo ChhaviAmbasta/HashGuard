@@ -10,6 +10,7 @@ import os
 import secrets
 from datetime import datetime
 from io import BytesIO
+from vercel.blob import sync as blob
 
 from utils.encryption import decrypt_bytes, encrypt_bytes
 from utils.file_hash import compute_sha256_from_path, compute_sha256_from_stream, compute_content_hash_from_stream
@@ -207,15 +208,23 @@ def get_file_absolute_path(upload_root, stored_filename, owner_id=None):
 
 
 def store_uploaded_file(upload_root, uploaded_file, extension):
-    upload_dir = ensure_upload_dir(upload_root)
     stored_filename = generate_stored_filename(extension)
-    absolute_path = os.path.join(upload_dir, stored_filename)
+
     uploaded_file.seek(0)
     data = uploaded_file.read()
+
     encrypted_data = encrypt_bytes(data)
-    with open(absolute_path, "wb") as f:
-        f.write(encrypted_data)
-    return stored_filename, absolute_path
+
+    blob_path = f"hashguard-files/{stored_filename}"
+
+    blob.put_blob(
+        blob_path,
+        encrypted_data,
+        access="private",
+        content_type="application/octet-stream"
+    )
+
+    return stored_filename, blob_path
 
 
 def create_file_record(
@@ -288,37 +297,48 @@ def process_file_upload(conn, upload_root, owner_id, uploaded_file, upload_time)
     if user_has_duplicate_content(conn, owner_id, content_hash):
         return False, "Duplicate content detected. This file already exists in the repository.", None
 
-    stored_filename, _ = store_uploaded_file(upload_root, uploaded_file, extension)
-    with open(get_file_absolute_path(upload_root, stored_filename, owner_id), "rb") as f:
-        disk_hash = compute_sha256_from_stream(BytesIO(decrypt_bytes(f.read())))
-    if disk_hash != sha256_hash:
-        absolute_path = get_file_absolute_path(upload_root, stored_filename, owner_id)
-        if os.path.exists(absolute_path):
-            os.remove(absolute_path)
-        return False, "File integrity check failed during upload. Please try again.", None
+    stored_filename, blob_path = store_uploaded_file(
+        upload_root, uploaded_file, extension
+    )
 
-    mime_type = guess_mime_type(original_filename, extension)
-    file_id = create_file_record(
-        conn,
-        owner_id,
-        original_filename,
-        stored_filename,
-        extension,
-        file_size,
-        mime_type,
-        sha256_hash,
-        content_hash,
-        upload_time,
-    )
-    log_file_audit(
-        conn,
-        file_id,
-        owner_id,
-        AUDIT_UPLOAD,
-        f"Uploaded '{original_filename}' ({format_file_size(file_size)}). SHA-256: {sha256_hash}",
-        upload_time,
-    )
-    return True, "File uploaded successfully.", file_id
+    try:
+        stored_blob = blob.get_blob(blob_path, access="private")
+        decrypted_data = decrypt_bytes(stored_blob.body)
+        verified_hash = compute_sha256_from_stream(BytesIO(decrypted_data))
+
+        if verified_hash != sha256_hash:
+            blob.delete_blob(blob_path)
+            return False, "File integrity check failed during upload. Please try again.", None
+
+        mime_type = guess_mime_type(original_filename, extension)
+        file_id = create_file_record(
+            conn,
+            owner_id,
+            original_filename,
+            stored_filename,
+            extension,
+            file_size,
+            mime_type,
+            sha256_hash,
+            content_hash,
+            upload_time,
+        )
+        log_file_audit(
+            conn,
+            file_id,
+            owner_id,
+            AUDIT_UPLOAD,
+            f"Uploaded '{original_filename}' ({format_file_size(file_size)}). SHA-256: {sha256_hash}",
+            upload_time,
+        )
+        return True, "File uploaded successfully.", file_id
+
+    except Exception:
+        try:
+            blob.delete_blob(blob_path)
+        except Exception:
+            pass
+        raise
 
 
 def soft_delete_file(conn, file_record, owner_id, timestamp):
@@ -343,22 +363,28 @@ def soft_delete_file(conn, file_record, owner_id, timestamp):
 
 
 def verify_file_integrity(conn, upload_root, file_record, actor_user_id, timestamp):
-    absolute_path = get_file_absolute_path(
-        upload_root, file_record["stored_filename"], file_record["owner_id"]
-    )
-    if not os.path.isfile(absolute_path):
-        return False, "Stored file could not be located on disk.", file_record["status"], None
+    blob_path = f"hashguard-files/{file_record['stored_filename']}"
 
-    with open(absolute_path, "rb") as f:
-        encrypted_data = f.read()
-    current_hash = compute_sha256_from_stream(BytesIO(decrypt_bytes(encrypted_data)))
+    try:
+        stored_blob = blob.get_blob(blob_path, access="private")
+        encrypted_data = stored_blob.body
+        decrypted_data = decrypt_bytes(encrypted_data)
+    except Exception:
+        return (
+            False,
+            "Stored file could not be located or decrypted in cloud storage.",
+            file_record["status"],
+            None,
+        )
+
+    current_hash = compute_sha256_from_stream(BytesIO(decrypted_data))
     stored_hash = file_record["sha256_hash"]
 
     if current_hash == stored_hash:
         new_status = FILE_STATUS_ACTIVE
         details = (
             f"Integrity verified for '{file_record['original_filename']}'. "
-            f"Hash match confirmed."
+            "Hash match confirmed."
         )
         conn.execute(
             """
@@ -369,7 +395,9 @@ def verify_file_integrity(conn, upload_root, file_record, actor_user_id, timesta
             """,
             (new_status, timestamp, file_record["id"]),
         )
-        log_file_audit(conn, file_record["id"], actor_user_id, AUDIT_VERIFY, details, timestamp)
+        log_file_audit(
+            conn, file_record["id"], actor_user_id, AUDIT_VERIFY, details, timestamp
+        )
         return True, "File integrity verified. Status: ACTIVE.", new_status, current_hash
 
     new_status = FILE_STATUS_MODIFIED
@@ -499,8 +527,6 @@ def process_file_replacement(conn, upload_root, file_record, uploaded_file, acto
     sha256_hash = compute_sha256_from_stream(uploaded_file)
     content_hash = compute_content_hash_from_stream(uploaded_file, extension)
 
-    print(f"[DEBUG replace] uploaded_size={file_size} sha256={sha256_hash}")
-
     if user_has_duplicate_content(conn, file_record["owner_id"], content_hash):
         existing = conn.execute(
             """
@@ -510,49 +536,63 @@ def process_file_replacement(conn, upload_root, file_record, uploaded_file, acto
             """,
             (file_record["owner_id"], content_hash, file_record["id"]),
         ).fetchone()
+
         if existing:
-            return False, "Duplicate content detected. This file already exists as '{}'.".format(existing["original_filename"])
+            return False, "Duplicate content detected. This file already exists as '{}'.".format(
+                existing["original_filename"]
+            )
 
-    stored_filename, absolute_path = store_uploaded_file(upload_root, uploaded_file, extension)
-    print(f"[DEBUG replace] stored_path={absolute_path}")
-
-    with open(absolute_path, "rb") as f:
-        encrypted_data = f.read()
-    print(f"[DEBUG replace] encrypted_size={len(encrypted_data)}")
-    decrypted_data = decrypt_bytes(encrypted_data)
-    print(f"[DEBUG replace] decrypted_size={len(decrypted_data)}")
-    disk_hash = compute_sha256_from_stream(BytesIO(decrypted_data))
-    print(f"[DEBUG replace] disk_sha256={disk_hash}")
-    if disk_hash != sha256_hash:
-        if os.path.exists(absolute_path):
-            os.remove(absolute_path)
-        return False, "File integrity check failed during replacement upload."
+    stored_filename, blob_path = store_uploaded_file(
+        upload_root, uploaded_file, extension
+    )
 
     try:
-        old_absolute_path = get_file_absolute_path(
-            upload_root, file_record["stored_filename"], file_record["owner_id"]
-        )
-        if os.path.exists(old_absolute_path) and os.path.isfile(old_absolute_path):
-            os.remove(old_absolute_path)
+        stored_blob = blob.get_blob(blob_path, access="private")
+        decrypted_data = decrypt_bytes(stored_blob.body)
+        disk_hash = compute_sha256_from_stream(BytesIO(decrypted_data))
+
+        if disk_hash != sha256_hash:
+            blob.delete_blob(blob_path)
+            return False, "File integrity check failed during replacement upload."
+
     except Exception:
-        pass
+        try:
+            blob.delete_blob(blob_path)
+        except Exception:
+            pass
+
+        return False, "Unable to verify replacement file in cloud storage."
 
     mime_type = guess_mime_type(original_filename, extension)
-    conn.execute(
-        """
-        UPDATE files
-        SET stored_filename = ?,
-            file_extension = ?,
-            file_size = ?,
-            mime_type = ?,
-            sha256_hash = ?,
-            content_hash = ?,
-            last_verified = ?,
-            status = 'ACTIVE'
-        WHERE id = ?
-        """,
-        (stored_filename, extension, file_size, mime_type, sha256_hash, content_hash, timestamp, file_record["id"]),
-    )
+
+    try:
+        conn.execute(
+            """
+            UPDATE files
+            SET stored_filename = ?,
+                file_extension = ?,
+                file_size = ?,
+                mime_type = ?,
+                sha256_hash = ?,
+                content_hash = ?,
+                last_verified = ?,
+                status = 'ACTIVE'
+            WHERE id = ?
+            """,
+            (
+                stored_filename,
+                extension,
+                file_size,
+                mime_type,
+                sha256_hash,
+                content_hash,
+                timestamp,
+                file_record["id"],
+            ),
+        )
+    except Exception:
+        blob.delete_blob(blob_path)
+        raise
 
     log_file_audit(
         conn,
@@ -562,4 +602,6 @@ def process_file_replacement(conn, upload_root, file_record, uploaded_file, acto
         f"Replaced file contents of '{file_record['original_filename']}' with '{original_filename}'. New SHA-256: {sha256_hash}",
         timestamp,
     )
+
+    # Old Blob is retained until the database transaction is committed.
     return True, "File contents replaced successfully."

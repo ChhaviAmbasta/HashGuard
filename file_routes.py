@@ -8,6 +8,8 @@ Purpose: Flask blueprint for authenticated file upload, global repository listin
 import os
 from io import BytesIO
 
+from vercel.blob import sync as blob
+
 from flask import Blueprint, flash, redirect, render_template, request, send_file, session, url_for
 
 from file_service import (
@@ -123,13 +125,12 @@ def create_files_blueprint(login_required, get_db_connection, utc_now_str, base_
                 flash("You do not have permission to download this file.", "danger")
                 return redirect(url_for("dashboard"))
 
-            absolute_path = get_file_absolute_path(
-                upload_root,
-                file_record["stored_filename"],
-                file_record["owner_id"],
-            )
-            if not os.path.isfile(absolute_path):
-                flash("Stored file could not be located on disk.", "danger")
+            blob_path = f"hashguard-files/{file_record['stored_filename']}"
+            try:
+                stored_blob = blob.get_blob(blob_path, access="private")
+                encrypted_data = stored_blob.body
+            except Exception:
+                flash("Stored file could not be located in cloud storage.", "danger")
                 return redirect(url_for("files.file_details", file_id=file_id))
 
             timestamp = utc_now_str()
@@ -140,8 +141,6 @@ def create_files_blueprint(login_required, get_db_connection, utc_now_str, base_
             conn.close()
 
         try:
-            with open(absolute_path, "rb") as f:
-                encrypted_data = f.read()
             decrypted_data = decrypt_bytes(encrypted_data)
             return send_file(
                 BytesIO(decrypted_data),
@@ -304,6 +303,7 @@ def create_files_blueprint(login_required, get_db_connection, utc_now_str, base_
                 flash("You do not have permission to replace the contents of this file.", "danger")
                 return redirect(url_for("files.file_details", file_id=file_id))
 
+            old_stored_filename = file_record["stored_filename"]
             timestamp = utc_now_str()
             success, message = process_file_replacement(
                 conn,
@@ -327,6 +327,12 @@ def create_files_blueprint(login_required, get_db_connection, utc_now_str, base_
                     )
 
                 conn.commit()
+                old_blob_path = f"hashguard-files/{old_stored_filename}"
+                try:
+                    blob.delete_blob(old_blob_path)
+                except Exception:
+                    # The new file is already committed; retain the old Blob if cleanup fails.
+                    pass
                 flash(message, "success")
             else:
                 conn.rollback()
